@@ -139,7 +139,8 @@ def test_probe_host_does_not_close_shared_resource_manager(monkeypatch):
         def __init__(self, *_a):
             pass
 
-        def open_resource(self, _r):
+        def open_resource(self, _r, open_timeout=0):
+            events.append(f"open_timeout={open_timeout}")
             return _Inst()
 
         def close(self):
@@ -149,4 +150,5 @@ def test_probe_host_does_not_close_shared_resource_manager(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyvisa", types.SimpleNamespace(ResourceManager=_RM))
     dev = discovery._probe_host("10.0.0.5", 0.5, try_instr=True, try_socket=False)
     assert dev is not None and dev.resource == "TCPIP0::10.0.0.5::INSTR"
-    assert events == ["inst.close"]
+    # Non-zero open_timeout: pyvisa's default 0 made VXI-11 opens flaky.
+    assert events == ["open_timeout=1000", "inst.close"]

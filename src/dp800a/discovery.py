@@ -173,7 +173,9 @@ def _probe_host(host: str, timeout: float, *, try_instr: bool, try_socket: bool)
     for resource, port, is_socket in resources:
         inst = None
         try:
-            inst = rm.open_resource(resource)
+            # open_timeout defaults to 0 (~100 ms VXI-11 connect in pyvisa-py),
+            # which made INSTR probes fail and only SOCKET resources show up.
+            inst = rm.open_resource(resource, open_timeout=max(1000, timeout_ms))
             inst.timeout = timeout_ms
             if is_socket:
                 inst.read_termination = "\n"

@@ -169,7 +169,7 @@ def create_app(driver: DP800ADriver | None = None) -> FastAPI:
         await ws.accept()
         try:
             while True:
-                snap = await run_blocking(drv.snapshot)
+                snap = await run_blocking(drv.snapshot, fast=True)
                 await ws.send_json(snap.model_dump())
                 await asyncio.sleep(0.5)
         except WebSocketDisconnect:

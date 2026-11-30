@@ -159,3 +159,101 @@ def test_snapshot_keeps_session_when_only_ch3_missing():
     assert snap.connected is True
     assert [c.channel for c in snap.channels] == [1, 2]
     assert d.is_connected()
+
+
+def test_open_resource_sets_open_timeout(monkeypatch):
+    import sys
+    import types
+
+    from dp800a import driver as drvmod
+
+    seen = {}
+
+    class _RM:
+        def __init__(self, *_a):
+            pass
+
+        def open_resource(self, resource, open_timeout=0):
+            seen["open_timeout"] = open_timeout
+            return types.SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "pyvisa", types.SimpleNamespace(ResourceManager=_RM))
+    drvmod._open_resource("TCPIP0::x::INSTR")
+    assert seen["open_timeout"] == drvmod.OPEN_TIMEOUT_MS > 0
+
+
+def _count_queries(d):
+    inst = d._inst
+    real = inst.query
+    log = []
+
+    def counting(cmd):
+        log.append(cmd)
+        return real(cmd)
+
+    inst.query = counting
+    return log
+
+
+def test_fast_snapshot_uses_few_queries_and_cache():
+    d = make_driver()
+    d.connect("FAKE")
+    d.apply(2, 12.0, 0.5)
+    d.set_output(2, True)
+    log = _count_queries(d)
+
+    first = d.snapshot(fast=True)  # cold cache: reads everything once
+    assert len(first.channels) == 3
+    log.clear()
+    snap = d.snapshot(fast=True)  # warm cache: OUTP? + MEAS:ALL? per channel
+    assert sorted(log) == sorted(
+        [f"OUTP? CH{c}" for c in (1, 2, 3)] + [f"MEAS:ALL? CH{c}" for c in (1, 2, 3)]
+    )
+    ch2 = next(c for c in snap.channels if c.channel == 2)
+    assert ch2.output_on is True
+    assert ch2.set_voltage == pytest.approx(12.0)
+    assert ch2.measurement.voltage == pytest.approx(12.0)
+    assert ch2.measurement.power == pytest.approx(6.0)
+
+    # Full snapshot (REST / MCP status) still re-reads everything.
+    log.clear()
+    d.snapshot()
+    assert any(cmd.startswith("APPL?") for cmd in log)
+
+
+def test_fast_snapshot_reflects_writes_immediately():
+    d = make_driver()
+    d.connect("FAKE")
+    d.snapshot(fast=True)
+    d.apply(1, 3.3, 0.1)
+    d.set_ovp(1, 4.0)
+    snap = d.snapshot(fast=True)
+    ch1 = next(c for c in snap.channels if c.channel == 1)
+    assert ch1.set_voltage == pytest.approx(3.3)
+    assert ch1.ovp_value == pytest.approx(4.0)
+
+
+def test_fast_snapshot_refreshes_one_stale_channel_per_call(monkeypatch):
+    from dp800a import driver as drvmod
+
+    d = make_driver()
+    d.connect("FAKE")
+    d.snapshot(fast=True)
+    log = _count_queries(d)
+    monkeypatch.setattr(drvmod, "SLOW_FIELDS_MAX_AGE_S", -1.0)  # everything stale
+    d.snapshot(fast=True)
+    assert sum(cmd.startswith("APPL?") for cmd in log) == 1
+
+
+def test_fast_snapshot_falls_back_without_meas_all():
+    d = make_driver()
+    d.connect("FAKE")
+    inst = d._inst
+    real = inst.query
+    inst.query = lambda cmd: "" if cmd.startswith("MEAS:ALL?") else real(cmd)
+    d.apply(1, 5.0, 1.0)
+    d.set_output(1, True)
+    snap = d.snapshot(fast=True)
+    ch1 = next(c for c in snap.channels if c.channel == 1)
+    assert ch1.measurement.voltage == pytest.approx(5.0)
+    assert d._meas_all_ok is False
