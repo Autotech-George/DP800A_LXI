@@ -123,3 +123,39 @@ def test_snapshot_when_connected():
     ch1 = next(c for c in snap.channels if c.channel == 1)
     assert ch1.output_on is True
     assert ch1.measurement.voltage == pytest.approx(5.0)
+
+
+def test_snapshot_drops_dead_session():
+    """If every channel query fails (e.g. the VISA session handle was closed
+    underneath us), snapshot must report disconnected instead of a frozen
+    connected-with-no-channels state."""
+    d = make_driver()
+    d.connect("FAKE")
+
+    def dead(_cmd):
+        raise RuntimeError("Invalid session handle. The resource might be closed.")
+
+    d._inst.query = dead  # type: ignore[union-attr]
+    d._inst.write = dead  # type: ignore[union-attr]
+    snap = d.snapshot()
+    assert snap.connected is False
+    assert not d.is_connected()
+
+
+def test_snapshot_keeps_session_when_only_ch3_missing():
+    """2-channel models: CH3 failing alone must not drop the connection."""
+    d = make_driver()
+    d.connect("FAKE")
+    inst = d._inst
+    real_query = inst.query
+
+    def no_ch3(cmd):
+        if "CH3" in cmd:
+            raise RuntimeError("timeout")
+        return real_query(cmd)
+
+    inst.query = no_ch3  # type: ignore[union-attr]
+    snap = d.snapshot()
+    assert snap.connected is True
+    assert [c.channel for c in snap.channels] == [1, 2]
+    assert d.is_connected()

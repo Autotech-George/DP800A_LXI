@@ -281,36 +281,45 @@ class DP800ADriver:
 
     # snapshot --------------------------------------------------------------
     def snapshot(self) -> StatusSnapshot:
-        if not self.is_connected():
-            return StatusSnapshot(connected=False)
-        channels: list[ChannelSnapshot] = []
-        for ch in (1, 2, 3):
-            try:
-                output_on = self.get_output(ch)
-                sv, si = self.get_setpoint(ch)
-                meas = self.measure(ch)
-                ovp_val, ovp_en = self.get_ovp(ch)
-                ocp_val, ocp_en = self.get_ocp(ch)
-                channels.append(
-                    ChannelSnapshot(
-                        channel=ch,
-                        output_on=output_on,
-                        set_voltage=sv,
-                        set_current=si,
-                        measurement=meas,
-                        ovp_value=ovp_val,
-                        ovp_enabled=ovp_en,
-                        ocp_value=ocp_val,
-                        ocp_enabled=ocp_en,
+        # Held for the whole pass so a concurrent connect() can't be undone by
+        # the dead-session disconnect below, and channels read consistently.
+        with self._lock:
+            if not self.is_connected():
+                return StatusSnapshot(connected=False)
+            channels: list[ChannelSnapshot] = []
+            for ch in (1, 2, 3):
+                try:
+                    output_on = self.get_output(ch)
+                    sv, si = self.get_setpoint(ch)
+                    meas = self.measure(ch)
+                    ovp_val, ovp_en = self.get_ovp(ch)
+                    ocp_val, ocp_en = self.get_ocp(ch)
+                    channels.append(
+                        ChannelSnapshot(
+                            channel=ch,
+                            output_on=output_on,
+                            set_voltage=sv,
+                            set_current=si,
+                            measurement=meas,
+                            ovp_value=ovp_val,
+                            ovp_enabled=ovp_en,
+                            ocp_value=ocp_val,
+                            ocp_enabled=ocp_en,
+                        )
                     )
-                )
-            except DriverError:
-                # Channel may not exist on a 2-channel model — skip silently.
-                continue
-        return StatusSnapshot(
-            connected=True,
-            resource=self._resource,
-            idn=self._idn,
-            tracking_on=self.get_tracking(),
-            channels=channels,
-        )
+                except DriverError:
+                    # Channel may not exist on a 2-channel model — skip silently.
+                    continue
+            if not channels:
+                # Every channel failed (even CH1, which every model has): the
+                # session is dead (closed handle, instrument gone). Drop it so
+                # clients see "disconnected" instead of a frozen "connected" state.
+                self.disconnect()
+                return StatusSnapshot(connected=False)
+            return StatusSnapshot(
+                connected=True,
+                resource=self._resource,
+                idn=self._idn,
+                tracking_on=self.get_tracking(),
+                channels=channels,
+            )

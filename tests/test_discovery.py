@@ -118,3 +118,35 @@ def test_adjacent_subnet_candidates_include_neighboring_class_c(monkeypatch):
     candidates = discovery._adjacent_subnet_candidates(limit=600)
     assert "10.0.1.35" in candidates
     assert "10.0.0.66" not in candidates
+
+
+def test_probe_host_does_not_close_shared_resource_manager(monkeypatch):
+    """pyvisa returns one cached ResourceManager per backend, shared with the
+    driver's live session. Discovery must close only the instruments it opens,
+    never the RM, or it kills the GUI's connection."""
+    events = []
+
+    class _Inst:
+        timeout = 0
+
+        def query(self, _cmd):
+            return "RIGOL TECHNOLOGIES,DP832A,X,1"
+
+        def close(self):
+            events.append("inst.close")
+
+    class _RM:
+        def __init__(self, *_a):
+            pass
+
+        def open_resource(self, _r):
+            return _Inst()
+
+        def close(self):
+            events.append("rm.close")
+
+    import sys
+    monkeypatch.setitem(sys.modules, "pyvisa", types.SimpleNamespace(ResourceManager=_RM))
+    dev = discovery._probe_host("10.0.0.5", 0.5, try_instr=True, try_socket=False)
+    assert dev is not None and dev.resource == "TCPIP0::10.0.0.5::INSTR"
+    assert events == ["inst.close"]
