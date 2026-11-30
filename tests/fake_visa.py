@@ -124,6 +124,11 @@ class FakeVisaResource:
         if u.startswith("APPL? "):
             ch = self._ch(cmd.split("? ", 1)[1])
             return f"CH{ch}:30V/3A,{self.channels[ch]['v']:.4f},{self.channels[ch]['i']:.4f}"
+        if u.startswith("MEAS:ALL? "):
+            ch = self._ch(cmd.split("? ", 1)[1])
+            c = self.channels[ch]
+            v, i = (c["v"], c["i"]) if c["out"] else (0.0, 0.0)
+            return f"{v:.4f},{i:.4f},{v * i:.3f}"
         if u.startswith("MEAS:VOLT? "):
             ch = self._ch(cmd.split("? ", 1)[1])
             v = self.channels[ch]["v"] if self.channels[ch]["out"] else 0.0

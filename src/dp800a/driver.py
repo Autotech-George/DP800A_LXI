@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Optional, Protocol
 
 from .models import (
@@ -10,6 +11,15 @@ from .models import (
     Measurement,
     StatusSnapshot,
 )
+
+
+OPEN_TIMEOUT_MS = 5000
+
+# Telemetry (snapshot(fast=True)) re-reads setpoints / OVP / OCP / tracking only
+# when they are older than this, and for at most one channel per call, so each
+# tick costs ~6 queries instead of ~31. Writes that change those values
+# invalidate the cache so the GUI reflects them on the next tick.
+SLOW_FIELDS_MAX_AGE_S = 5.0
 
 
 class DriverError(RuntimeError):
@@ -31,7 +41,10 @@ def _open_resource(resource: str) -> _VisaResource:
     import pyvisa  # local import keeps test environments without VISA happy
 
     rm = pyvisa.ResourceManager("@py")
-    inst = rm.open_resource(resource)
+    # pyvisa's default open_timeout is 0, which gives pyvisa-py's VXI-11 TCP
+    # connect only ~100 ms; a busy DP832A often takes longer, so INSTR opens
+    # failed intermittently with VI_ERROR_RSRC_NFOUND.
+    inst = rm.open_resource(resource, open_timeout=OPEN_TIMEOUT_MS)
     inst.timeout = 5000
     inst.read_termination = "\n"
     inst.write_termination = "\n"
@@ -52,6 +65,10 @@ class DP800ADriver:
         self._resource: Optional[str] = None
         self._idn: Optional[str] = None
         self._lock = threading.RLock()
+        # Telemetry cache: channel -> (monotonic time, slow fields); tracking.
+        self._slow: dict[int, tuple[float, dict]] = {}
+        self._tracking_cache: Optional[tuple[float, bool]] = None
+        self._meas_all_ok = True  # MEAS:ALL? supported on this connection
 
     # -- config -------------------------------------------------------------
     def update_config(self, config: AppConfig) -> None:
@@ -93,6 +110,13 @@ class DP800ADriver:
             self._inst = None
             self._resource = None
             self._idn = None
+            self._invalidate_cache()
+            self._meas_all_ok = True
+
+    def _invalidate_cache(self) -> None:
+        with self._lock:
+            self._slow.clear()
+            self._tracking_cache = None
 
     @property
     def resource(self) -> Optional[str]:
@@ -111,6 +135,9 @@ class DP800ADriver:
     def _write(self, cmd: str) -> None:
         with self._lock:
             inst = self._require()
+            # Any write may change setpoints/protection/tracking (APPL, OVP,
+            # *RCL, raw SCPI…): drop cached values so telemetry re-reads them.
+            self._invalidate_cache()
             try:
                 inst.write(cmd)
             except Exception as exc:
@@ -280,37 +307,78 @@ class DP800ADriver:
         return self._query(scpi)
 
     # snapshot --------------------------------------------------------------
-    def snapshot(self) -> StatusSnapshot:
-        if not self.is_connected():
-            return StatusSnapshot(connected=False)
-        channels: list[ChannelSnapshot] = []
-        for ch in (1, 2, 3):
+    def _measure_fast(self, channel: int) -> Measurement:
+        """V/I/P in one round trip via MEAS:ALL?, falling back to measure()."""
+        if self._meas_all_ok:
             try:
-                output_on = self.get_output(ch)
-                sv, si = self.get_setpoint(ch)
-                meas = self.measure(ch)
-                ovp_val, ovp_en = self.get_ovp(ch)
-                ocp_val, ocp_en = self.get_ocp(ch)
-                channels.append(
-                    ChannelSnapshot(
-                        channel=ch,
-                        output_on=output_on,
-                        set_voltage=sv,
-                        set_current=si,
-                        measurement=meas,
-                        ovp_value=ovp_val,
-                        ovp_enabled=ovp_en,
-                        ocp_value=ocp_val,
-                        ocp_enabled=ocp_en,
-                    )
+                parts = self._query(f"MEAS:ALL? CH{channel}").split(",")
+                return Measurement(
+                    voltage=float(parts[0]), current=float(parts[1]), power=float(parts[2])
                 )
             except DriverError:
-                # Channel may not exist on a 2-channel model — skip silently.
-                continue
-        return StatusSnapshot(
-            connected=True,
-            resource=self._resource,
-            idn=self._idn,
-            tracking_on=self.get_tracking(),
-            channels=channels,
+                # Could be an unsupported command or a dead link; measure()
+                # below tells them apart (and raises if the link is dead).
+                self._meas_all_ok = False
+            except (ValueError, IndexError):
+                self._meas_all_ok = False
+        return self.measure(channel)
+
+    def _read_slow_fields(self, channel: int) -> dict:
+        sv, si = self.get_setpoint(channel)
+        ovp_val, ovp_en = self.get_ovp(channel)
+        ocp_val, ocp_en = self.get_ocp(channel)
+        return dict(
+            set_voltage=sv, set_current=si,
+            ovp_value=ovp_val, ovp_enabled=ovp_en,
+            ocp_value=ocp_val, ocp_enabled=ocp_en,
         )
+
+    def snapshot(self, fast: bool = False) -> StatusSnapshot:
+        """Read the full instrument state.
+
+        ``fast=False`` (REST/MCP status) re-reads everything (~31 queries).
+        ``fast=True`` (WebSocket telemetry) reads output state + MEAS:ALL? per
+        channel every call, and setpoints/OVP/OCP/tracking from a cache that is
+        refreshed when stale (one stale channel per call) or after any write.
+        """
+        # Held for the whole pass so a concurrent connect() can't be undone by
+        # the dead-session disconnect below, and channels read consistently.
+        with self._lock:
+            if not self.is_connected():
+                return StatusSnapshot(connected=False)
+            now = time.monotonic()
+            refreshed_stale = False
+            channels: list[ChannelSnapshot] = []
+            for ch in (1, 2, 3):
+                try:
+                    output_on = self.get_output(ch)
+                    meas = self._measure_fast(ch) if fast else self.measure(ch)
+                    cached = self._slow.get(ch)
+                    stale = cached is not None and now - cached[0] > SLOW_FIELDS_MAX_AGE_S
+                    if not fast or cached is None or (stale and not refreshed_stale):
+                        refreshed_stale = refreshed_stale or stale
+                        cached = (now, self._read_slow_fields(ch))
+                        self._slow[ch] = cached
+                    channels.append(
+                        ChannelSnapshot(channel=ch, output_on=output_on, measurement=meas, **cached[1])
+                    )
+                except DriverError:
+                    # Channel may not exist on a 2-channel model — skip silently.
+                    continue
+            if not channels:
+                # Every channel failed (even CH1, which every model has): the
+                # session is dead (closed handle, instrument gone). Drop it so
+                # clients see "disconnected" instead of a frozen "connected" state.
+                self.disconnect()
+                return StatusSnapshot(connected=False)
+            tc = self._tracking_cache
+            if not fast or tc is None or now - tc[0] > SLOW_FIELDS_MAX_AGE_S:
+                tc = (now, self.get_tracking())
+                self._tracking_cache = tc
+            return StatusSnapshot(
+                connected=True,
+                resource=self._resource,
+                idn=self._idn,
+                tracking_on=tc[1],
+                channels=channels,
+            )

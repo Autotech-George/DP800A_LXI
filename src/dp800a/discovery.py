@@ -161,37 +161,40 @@ def _probe_host(host: str, timeout: float, *, try_instr: bool, try_socket: bool)
     if not resources:
         return None
 
-    rm = None
+    # NOTE: never call rm.close() here. pyvisa caches one ResourceManager per
+    # backend, so this is the *same* object the driver used to open its live
+    # session; closing it would invalidate the driver's connection. Closing only
+    # the instruments we open below is enough.
     try:
         rm = pyvisa.ResourceManager("@py")
-        timeout_ms = max(200, int(timeout * 1000))
-        for resource, port, is_socket in resources:
-            inst = None
-            try:
-                inst = rm.open_resource(resource)
-                inst.timeout = timeout_ms
-                if is_socket:
-                    inst.read_termination = "\n"
-                    inst.write_termination = "\n"
-                idn = inst.query("*IDN?").strip()
-                if not idn:
-                    continue
-                return DiscoveredDevice(
-                    name=_name_from_idn(idn, host),
-                    host=host,
-                    port=port,
-                    resource=resource,
-                )
-            except Exception:
+    except Exception:
+        return None
+    timeout_ms = max(200, int(timeout * 1000))
+    for resource, port, is_socket in resources:
+        inst = None
+        try:
+            # open_timeout defaults to 0 (~100 ms VXI-11 connect in pyvisa-py),
+            # which made INSTR probes fail and only SOCKET resources show up.
+            inst = rm.open_resource(resource, open_timeout=max(1000, timeout_ms))
+            inst.timeout = timeout_ms
+            if is_socket:
+                inst.read_termination = "\n"
+                inst.write_termination = "\n"
+            idn = inst.query("*IDN?").strip()
+            if not idn:
                 continue
-            finally:
-                if inst is not None:
-                    with contextlib.suppress(Exception):
-                        inst.close()
-    finally:
-        if rm is not None:
-            with contextlib.suppress(Exception):
-                rm.close()
+            return DiscoveredDevice(
+                name=_name_from_idn(idn, host),
+                host=host,
+                port=port,
+                resource=resource,
+            )
+        except Exception:
+            continue
+        finally:
+            if inst is not None:
+                with contextlib.suppress(Exception):
+                    inst.close()
 
     return None
 
